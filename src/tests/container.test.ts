@@ -396,6 +396,32 @@ describe('Container', () => {
     );
   });
 
+  test.for([204, 205, 304])(
+    'containerFetch should proxy a %i response that has an empty body stream',
+    async (status, { mockCtx, container }) => {
+      // workerd's IdentityTransformStream is not available in Node.
+      vi.stubGlobal('IdentityTransformStream', TransformStream);
+
+      mockCtx.container.running = true;
+      mockCtx.storage.get.mockResolvedValue({ status: 'healthy', lastChange: Date.now() });
+      mockCtx.container.getTcpPort.mockReturnValue({
+        fetch: vi.fn(() =>
+          Promise.resolve({
+            status,
+            headers: new Headers(),
+            webSocket: null,
+            body: new ReadableStream({ start: controller => controller.close() }),
+          })
+        ),
+      });
+
+      const response = await container.containerFetch(new Request('https://example.com/test'));
+
+      expect(response.status).toBe(status);
+      expect(response.body).toBeNull();
+    }
+  );
+
   test('containerFetch should return 429 when startup is rate limited', async ({ container }) => {
     const mockRequest = new Request('https://example.com/test', { method: 'GET' });
     using startSpy = vi

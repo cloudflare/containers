@@ -1290,7 +1290,11 @@ export class Container<Env = Cloudflare.Env> extends DurableObject<Env> {
         return new Response(null, { status: res.status, webSocket: client, headers: res.headers });
       }
 
-      if (res.body !== null) {
+      // 101, 204, 205 and 304 responses must not carry a body, and `new Response()` throws
+      // if given one, even an empty stream. Proxy them without a body wrapper.
+      const hasNullBodyStatus = [101, 204, 205, 304].includes(res.status);
+
+      if (res.body !== null && !hasNullBodyStatus) {
         const { readable, writable } = new IdentityTransformStream();
         res.body?.pipeTo(writable).finally(() => {
           this.decrementInflight();
@@ -1300,7 +1304,7 @@ export class Container<Env = Cloudflare.Env> extends DurableObject<Env> {
       }
 
       this.decrementInflight();
-      return res;
+      return hasNullBodyStatus ? new Response(null, res) : res;
     } catch (e) {
       this.decrementInflight();
 
