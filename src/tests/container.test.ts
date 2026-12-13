@@ -74,6 +74,78 @@ describe('Container', () => {
     expect(mockCtx.container.getTcpPort).toHaveBeenCalledWith(8080);
   });
 
+  test('a timed-out startup probe should let concurrent callers check port readiness', async ({
+    mockCtx,
+    container,
+    onTestFinished,
+  }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    mockCtx.container.getTcpPort.mockReturnValueOnce({
+      fetch: vi.fn((_url: string, { signal }: { signal: AbortSignal }) => {
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason));
+        });
+      }),
+    });
+    using waitForPort = vi.spyOn(container, 'waitForPort');
+    const start = () =>
+      container.startAndWaitForPorts({
+        ports: 8080,
+        cancellationOptions: { abort: new AbortController().signal, instanceGetTimeoutMS: 1 },
+      });
+
+    const started = Promise.all([start(), start()]);
+    await vi.runAllTimersAsync();
+
+    expect(mockCtx.container.start).toHaveBeenCalledTimes(1);
+    expect(waitForPort).toHaveBeenCalledTimes(2);
+    await started;
+  });
+
+  test('caller cancellation during the startup probe should skip port checks', async ({
+    mockCtx,
+    container,
+  }) => {
+    const controller = new AbortController();
+    mockCtx.container.getTcpPort.mockReturnValueOnce({
+      fetch: vi.fn((_url: string, { signal }: { signal: AbortSignal }) => {
+        controller.abort();
+        return Promise.reject(signal.reason);
+      }),
+    });
+    using waitForPort = vi.spyOn(container, 'waitForPort');
+
+    await expect(
+      container.startAndWaitForPorts({
+        ports: 8080,
+        cancellationOptions: { abort: controller.signal, instanceGetTimeoutMS: 1 },
+      })
+    ).rejects.toThrow('Aborted waiting for container to start');
+    expect(waitForPort).not.toHaveBeenCalled();
+  });
+
+  test('an AbortError before the probe timeout should still surface a container exit', async ({
+    mockCtx,
+    container,
+  }) => {
+    mockCtx.container.monitor.mockResolvedValueOnce(17);
+    mockCtx.container.getTcpPort.mockReturnValueOnce({
+      fetch: vi.fn().mockRejectedValue(new DOMException('Connection closed', 'AbortError')),
+    });
+    using waitForPort = vi.spyOn(container, 'waitForPort');
+
+    await expect(
+      container.startAndWaitForPorts({
+        ports: 8080,
+        cancellationOptions: { instanceGetTimeoutMS: 1, waitInterval: 1 },
+      })
+    ).rejects.toThrow('exit code: 17');
+    expect(waitForPort).not.toHaveBeenCalled();
+  });
+
   test('startAndWaitForPorts should surface rate-limited startup errors on the final retry', async ({
     mockCtx,
     container,

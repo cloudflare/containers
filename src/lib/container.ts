@@ -1839,12 +1839,18 @@ export class Container<Env = Cloudflare.Env> extends DurableObject<Env> {
 
       // TODO: Make this the port I'm trying to get!
       const port = this.container.getTcpPort(waitOptions.portToCheck);
+      const combinedSignal = addTimeoutSignal(waitOptions.signal, PING_TIMEOUT_MS);
       try {
-        const combinedSignal = addTimeoutSignal(waitOptions.signal, PING_TIMEOUT_MS);
         await port.fetch('http://containerstarthealthcheck', { signal: combinedSignal });
         return tries;
       } catch (error) {
-        if (isNotListeningError(error) && this.container.running) {
+        const probeTimedOut =
+          combinedSignal.aborted &&
+          !waitOptions.signal?.aborted &&
+          error instanceof Error &&
+          error.name === 'AbortError';
+        // A slow app can still become ready. Waiting on the monitor here would block until exit.
+        if (this.container.running && (isNotListeningError(error) || probeTimedOut)) {
           return tries;
         }
 
