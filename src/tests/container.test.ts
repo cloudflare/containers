@@ -3,6 +3,16 @@ import { Container } from '../lib/container';
 import { getRandom } from '../lib/utils';
 import { MockWebSocket, test, webSocketPairSpy, type MockCtx } from './fixtures';
 
+// vi.fn() observes returned promises to record their settlement, which would
+// hide an unhandled monitor rejection from the test runner.
+function rejectNextMonitor(runtime: { monitor(): Promise<unknown> }, error: Error): void {
+  const monitor = runtime.monitor;
+  runtime.monitor = () => {
+    runtime.monitor = monitor;
+    return Promise.reject(error);
+  };
+}
+
 describe('Container', () => {
   test('should initialize with default values', ({ container }) => {
     expect(container.defaultPort).toBe(8080);
@@ -74,6 +84,49 @@ describe('Container', () => {
     expect(mockCtx.container.getTcpPort).toHaveBeenCalledWith(8080);
   });
 
+  test('start should retry a rejected monitor without an unhandled rejection', async ({
+    mockCtx,
+    container,
+  }) => {
+    using onError = vi.spyOn(container, 'onError');
+    rejectNextMonitor(
+      mockCtx.container,
+      new Error('there is no container instance that can be provided to this durable object')
+    );
+    mockCtx.container.getTcpPort.mockReturnValueOnce({
+      fetch: vi.fn().mockImplementation(async () => {
+        mockCtx.container.running = false;
+        throw new Error('startup probe failed');
+      }),
+    });
+
+    await container.start(undefined, { portToCheck: 8080, retries: 2, waitInterval: 1 });
+
+    expect(mockCtx.container.start).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  test('startAndWaitForPorts should handle a running container monitor without an unhandled rejection', async ({
+    mockCtx,
+    container,
+  }) => {
+    using onError = vi.spyOn(container, 'onError').mockResolvedValue(undefined);
+    mockCtx.container.running = true;
+    const error = new Error('container stopped');
+    rejectNextMonitor(mockCtx.container, error);
+    mockCtx.container.getTcpPort.mockReturnValueOnce({
+      fetch: vi.fn().mockImplementation(async () => {
+        await new Promise(resolve => setTimeout(resolve, 1));
+        return new Response('OK');
+      }),
+    });
+
+    await container.startAndWaitForPorts(8080);
+
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(error));
+    expect(mockCtx.container.start).not.toHaveBeenCalled();
+  });
+
   test('startAndWaitForPorts should surface rate-limited startup errors on the final retry', async ({
     mockCtx,
     container,
@@ -82,11 +135,8 @@ describe('Container', () => {
       throw error;
     });
 
-    mockCtx.container.monitor.mockReturnValue({
-      catch: vi
-        .fn()
-        .mockResolvedValue(new Error('you are requesting too many containers per second')),
-    } as unknown as Promise<unknown>);
+    const rateLimit = new Error('you are requesting too many containers per second');
+    rejectNextMonitor(mockCtx.container, rateLimit);
     mockCtx.container.getTcpPort.mockReturnValue({
       fetch: vi.fn().mockRejectedValue(new Error('unexpected startup failure')),
     });
@@ -96,8 +146,9 @@ describe('Container', () => {
         ports: 8080,
         cancellationOptions: { instanceGetTimeoutMS: 1, waitInterval: 1 },
       })
-    ).rejects.toThrow('you are requesting too many containers per second');
-    expect(onErrorSpy).toHaveBeenCalled();
+    ).rejects.toBe(rateLimit);
+    expect(onErrorSpy).toHaveBeenCalledTimes(1);
+    expect(onErrorSpy).toHaveBeenCalledWith(rateLimit);
     expect(mockCtx.storage.put).toHaveBeenCalledWith(
       '__CF_CONTAINER_STATE',
       expect.objectContaining({ status: 'stopped' })

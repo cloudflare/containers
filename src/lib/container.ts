@@ -1718,6 +1718,14 @@ export class Container<Env = Cloudflare.Env> extends DurableObject<Env> {
   //     CONTAINER INTERACTION & MONITORING
   // ===========================================
 
+  private monitorDuringStartup(): Promise<unknown> {
+    const monitor = this.container.monitor();
+    // The monitor can reject while we're probing a port or waiting to retry.
+    // Keep the original promise for handleError or setupMonitorCallbacks.
+    void monitor.catch(() => undefined);
+    return monitor;
+  }
+
   /**
    * Tries to start a container if it's not already running
    * Returns the number of tries used
@@ -1736,7 +1744,7 @@ export class Container<Env = Cloudflare.Env> extends DurableObject<Env> {
     // Fast path: container is already running and no start is in flight.
     if (this.container.running) {
       if (!this.monitor) {
-        this.monitor = this.container.monitor();
+        this.monitor = this.monitorDuringStartup();
       }
 
       return 0;
@@ -1829,7 +1837,7 @@ export class Container<Env = Cloudflare.Env> extends DurableObject<Env> {
       if (!this.container.running) {
         await this.refreshOutboundInterception();
         this.container.start(startConfig);
-        this.monitor = this.container.monitor();
+        this.monitor = this.monitorDuringStartup();
         await this.state.setRunning();
       } else {
         await this.scheduleNextAlarm();
